@@ -3,6 +3,7 @@
 import re
 import hashlib
 import math
+import time
 import requests
 import fitz
 
@@ -76,12 +77,10 @@ def split_chunks(text: str, size: int = 1050, overlap: int = 140) -> List[str]:
 
 
 def embed_texts(texts, task_type):
-    """Generate embeddings through Google's hosted API."""
+    """Generate embeddings through Google's hosted API with rate-limit retries."""
 
     if not GEMINI_API_KEY:
-        raise RuntimeError(
-            "GEMINI_API_KEY is missing. Add it to the backend environment variables."
-        )
+        raise RuntimeError("GEMINI_API_KEY is missing.")
 
     payload = {
         "requests": [
@@ -95,26 +94,44 @@ def embed_texts(texts, task_type):
         ]
     }
 
-    response = requests.post(
-        API_URL,
-        params={"key": GEMINI_API_KEY},
-        json=payload,
-        timeout=60,
-    )
+    for attempt in range(6):
+        response = requests.post(
+            API_URL,
+            params={"key": GEMINI_API_KEY},
+            json=payload,
+            timeout=60,
+        )
 
-    if not response.ok:
+        if response.ok:
+            data = response.json()
+            embeddings = data.get("embeddings", [])
+
+            if len(embeddings) != len(texts):
+                raise RuntimeError("Gemini returned an unexpected number of embeddings.")
+
+            return [item["values"] for item in embeddings]
+
+        if response.status_code == 429:
+            match = re.search(r"retry in ([0-9.]+)s", response.text, re.I)
+            wait_seconds = float(match.group(1)) + 2 if match else 45
+            wait_seconds = min(wait_seconds, 90)
+
+            if attempt == 5:
+                break
+
+            print(f"Gemini rate limit reached. Retrying in {wait_seconds:.0f} seconds.")
+            time.sleep(wait_seconds)
+            continue
+
         raise RuntimeError(
             f"Gemini embedding API error ({response.status_code}): "
             f"{response.text[:1000]}"
         )
 
-    data = response.json()
-    embeddings = data.get("embeddings", [])
-
-    if len(embeddings) != len(texts):
-        raise RuntimeError("Gemini returned an unexpected number of embeddings.")
-
-    return [item["values"] for item in embeddings]
+    raise RuntimeError(
+        "Gemini embedding quota is still exhausted after retries. "
+        "Wait before trying again or check your Google AI Studio quota."
+    )
 
 
 def cosine_similarity(a, b):
@@ -192,9 +209,11 @@ def ingest(force: bool = False) -> Dict[str, Any]:
     new_records = []
 
     # Keep batches small to avoid oversized embedding requests.
-    batch_size = 16
+    batch_size = 8
 
     for start in range(0, len(documents), batch_size):
+        if start > 0:
+            time.sleep(5)
         batch = documents[start:start + batch_size]
         vectors = embed_texts(
             [item["text"] for item in batch],
