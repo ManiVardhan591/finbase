@@ -1,95 +1,239 @@
-"""PDF ingestion and grounded RAG retrieval for the FinBase knowledge base."""
-import re, hashlib, json
-from pathlib import Path
-from typing import List, Dict, Any
-import fitz
-import chromadb
-from sentence_transformers import SentenceTransformer
-from .config import DATA_DIR, CHROMA_DIR, EMBEDDING_MODEL, TOP_K, MIN_RELEVANCE
+"""Lightweight PDF ingestion and Gemini-powered RAG retrieval."""
 
-_client = None
-_collection = None
-_model = None
+import re
+import hashlib
+import math
+import requests
+import fitz
+
+from typing import List, Dict, Any
+from .config import DATA_DIR, EMBEDDING_MODEL, GEMINI_API_KEY, TOP_K
+
+API_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/"
+    f"models/{EMBEDDING_MODEL}:batchEmbedContents"
+)
+
+_records = []
+_indexed = False
+
+
+class MemoryIndex:
+    """Small compatibility object used by the existing API endpoints."""
+
+    def count(self):
+        return len(_records)
+
+
+_collection = MemoryIndex()
+
 
 def resources():
-    global _client, _collection, _model
-    if _model is None:
-        _model = SentenceTransformer(EMBEDDING_MODEL)
-    if _client is None:
-        CHROMA_DIR.mkdir(parents=True, exist_ok=True)
-        _client = chromadb.PersistentClient(path=str(CHROMA_DIR))
-        _collection = _client.get_or_create_collection('finbase_knowledge', metadata={'hnsw:space':'cosine'})
-    return _collection, _model
+    return _collection, None
+
 
 def clean_text(text: str) -> str:
-    text = text.replace('\u0000',' ').replace('\u00a0',' ')
-    text = re.sub(r'(?<=\w)-\n(?=\w)', '', text)
-    text = re.sub(r'[ \t]+', ' ', text)
-    text = re.sub(r'\n{3,}', '\n\n', text)
+    text = text.replace("\u0000", " ").replace("\u00a0", " ")
+    text = re.sub(r"(?<=\w)-\n(?=\w)", "", text)
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()
 
+
 def split_chunks(text: str, size: int = 1050, overlap: int = 140) -> List[str]:
-    # Paragraph-aware splitting preserves policy clauses and table row groups as much as possible.
-    paras = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
-    chunks, current = [], ''
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    chunks = []
+    current = ""
+
     for para in paras:
         if len(para) > size:
-            if current: chunks.append(current); current = ''
+            if current:
+                chunks.append(current)
+                current = ""
+
             start = 0
             while start < len(para):
-                piece = para[start:start+size]
-                if piece.strip(): chunks.append(piece.strip())
-                start += size-overlap
+                piece = para[start:start + size]
+                if piece.strip():
+                    chunks.append(piece.strip())
+                start += size - overlap
             continue
-        candidate = (current + '\n\n' + para).strip() if current else para
-        if len(candidate) <= size: current = candidate
+
+        candidate = (current + "\n\n" + para).strip() if current else para
+
+        if len(candidate) <= size:
+            current = candidate
         else:
-            if current: chunks.append(current)
-            tail = current[-overlap:] if current else ''
-            current = (tail + '\n' + para).strip()
-    if current: chunks.append(current)
+            if current:
+                chunks.append(current)
+            tail = current[-overlap:] if current else ""
+            current = (tail + "\n" + para).strip()
+
+    if current:
+        chunks.append(current)
+
     return [c for c in chunks if len(c) > 35]
 
+
+def embed_texts(texts, task_type):
+    """Generate embeddings through Google's hosted API."""
+
+    if not GEMINI_API_KEY:
+        raise RuntimeError(
+            "GEMINI_API_KEY is missing. Add it to the backend environment variables."
+        )
+
+    payload = {
+        "requests": [
+            {
+                "model": f"models/{EMBEDDING_MODEL}",
+                "content": {"parts": [{"text": text}]},
+                "taskType": task_type,
+                "outputDimensionality": 768,
+            }
+            for text in texts
+        ]
+    }
+
+    response = requests.post(
+        API_URL,
+        params={"key": GEMINI_API_KEY},
+        json=payload,
+        timeout=60,
+    )
+
+    if not response.ok:
+        raise RuntimeError(
+            f"Gemini embedding API error ({response.status_code}): "
+            f"{response.text[:1000]}"
+        )
+
+    data = response.json()
+    embeddings = data.get("embeddings", [])
+
+    if len(embeddings) != len(texts):
+        raise RuntimeError("Gemini returned an unexpected number of embeddings.")
+
+    return [item["values"] for item in embeddings]
+
+
+def cosine_similarity(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    norm_a = math.sqrt(sum(x * x for x in a))
+    norm_b = math.sqrt(sum(y * y for y in b))
+
+    if not norm_a or not norm_b:
+        return 0.0
+
+    return dot / (norm_a * norm_b)
+
+
 def ingest(force: bool = False) -> Dict[str, Any]:
-    collection, model = resources()
-    if collection.count() and not force:
-        return {'status':'already_indexed','chunks':collection.count(),'message':'Use force=true to rebuild the index.'}
-    if force and collection.count():
-        ids = collection.get(include=[])['ids']
-        if ids: collection.delete(ids=ids)
-    pdfs = sorted(DATA_DIR.glob('*.pdf'))
-    if not pdfs: raise RuntimeError(f'No PDFs found in {DATA_DIR}')
-    ids, docs, metas = [], [], []
+    global _records, _indexed
+
+    if _indexed and not force:
+        return {
+            "status": "already_indexed",
+            "chunks": len(_records),
+            "message": "Use force=true to rebuild the index.",
+        }
+
+    pdfs = sorted(DATA_DIR.glob("*.pdf"))
+
+    if not pdfs:
+        raise RuntimeError(f"No PDFs found in {DATA_DIR}")
+
+    documents = []
+
     for pdf in pdfs:
-        doc = fitz.open(pdf)
-        title = clean_text(doc[0].get_text()).split('\n')[0] if len(doc) else pdf.stem
-        doc_code_match = re.search(r'Document Code:\s*([^\n]+)', clean_text(doc[0].get_text()) if len(doc) else '')
-        doc_code = doc_code_match.group(1).strip() if doc_code_match else pdf.stem
-        for page_no, page in enumerate(doc, start=1):
-            page_text = clean_text(page.get_text(sort=True))
-            if not page_text: continue
-            # Section heading context is carried into chunks, including on continuation pages.
-            sections = re.findall(r'(?:Section\s+\d+[^\n]*|Section\s+[A-Z0-9-]+[^\n]*)', page_text, re.I)
-            section = sections[0][:180] if sections else 'General / continuation'
-            for idx, chunk in enumerate(split_chunks(page_text)):
-                stable = hashlib.sha1(f'{pdf.name}:{page_no}:{idx}:{chunk}'.encode()).hexdigest()[:20]
-                ids.append(stable); docs.append(chunk)
-                metas.append({'source':pdf.name,'title':title[:220],'document_code':doc_code[:100], 'page':page_no,'section':section,'chunk_index':idx})
-        doc.close()
-    batch = 64
-    for start in range(0,len(docs),batch):
-        texts = docs[start:start+batch]
-        vectors = model.encode(texts, normalize_embeddings=True).tolist()
-        collection.add(ids=ids[start:start+batch], documents=texts, metadatas=metas[start:start+batch], embeddings=vectors)
-    return {'status':'indexed','documents':len(pdfs),'chunks':len(docs),'files':[p.name for p in pdfs]}
+        with fitz.open(pdf) as doc:
+            first_page = clean_text(doc[0].get_text()) if len(doc) else pdf.stem
+            title = first_page.split("\n")[0] if first_page else pdf.stem
+
+            code_match = re.search(
+                r"Document Code:\s*([^\n]+)", first_page, re.I
+            )
+            doc_code = code_match.group(1).strip() if code_match else pdf.stem
+
+            for page_no, page in enumerate(doc, start=1):
+                page_text = clean_text(page.get_text(sort=True))
+
+                if not page_text:
+                    continue
+
+                sections = re.findall(
+                    r"(?:Section\s+\d+[^\n]*|Section\s+[A-Z0-9-]+[^\n]*)",
+                    page_text,
+                    re.I,
+                )
+                section = sections[0][:180] if sections else "General / continuation"
+
+                for idx, chunk in enumerate(split_chunks(page_text)):
+                    stable = hashlib.sha1(
+                        f"{pdf.name}:{page_no}:{idx}:{chunk}".encode()
+                    ).hexdigest()[:20]
+
+                    documents.append({
+                        "id": stable,
+                        "text": chunk,
+                        "metadata": {
+                            "source": pdf.name,
+                            "title": title[:220],
+                            "document_code": doc_code[:100],
+                            "page": page_no,
+                            "section": section,
+                            "chunk_index": idx,
+                        },
+                    })
+
+    if not documents:
+        raise RuntimeError("No readable text was found in the PDF documents.")
+
+    new_records = []
+
+    # Keep batches small to avoid oversized embedding requests.
+    batch_size = 16
+
+    for start in range(0, len(documents), batch_size):
+        batch = documents[start:start + batch_size]
+        vectors = embed_texts(
+            [item["text"] for item in batch],
+            "RETRIEVAL_DOCUMENT",
+        )
+
+        for item, vector in zip(batch, vectors):
+            item["embedding"] = vector
+            new_records.append(item)
+
+    _records = new_records
+    _indexed = True
+
+    return {
+        "status": "indexed",
+        "documents": len(pdfs),
+        "chunks": len(_records),
+        "files": [p.name for p in pdfs],
+    }
+
 
 def retrieve(query: str, top_k: int = TOP_K):
-    collection, model = resources()
-    if collection.count() == 0: ingest()
-    qv = model.encode([query], normalize_embeddings=True).tolist()[0]
-    result = collection.query(query_embeddings=[qv], n_results=min(max(1,top_k),collection.count()), include=['documents','metadatas','distances'])
-    hits=[]
-    for text,meta,distance in zip(result['documents'][0],result['metadatas'][0],result['distances'][0]):
-        relevance = max(0.0, min(1.0, 1.0-float(distance)))
-        hits.append({'text':text,'metadata':meta,'relevance':round(relevance,4)})
-    return hits
+    if not _indexed or not _records:
+        ingest()
+
+    query_vector = embed_texts([query], "RETRIEVAL_QUERY")[0]
+
+    scored = []
+
+    for item in _records:
+        similarity = cosine_similarity(query_vector, item["embedding"])
+        relevance = max(0.0, min(1.0, similarity))
+
+        scored.append({
+            "text": item["text"],
+            "metadata": item["metadata"],
+            "relevance": round(relevance, 4),
+        })
+
+    scored.sort(key=lambda item: item["relevance"], reverse=True)
+
+    return scored[:max(1, top_k)]

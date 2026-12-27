@@ -70,4 +70,5 @@ def chat(req:ChatRequest):
 
 @app.get('/api/stats')
 def stats():
-    c,_=resources(); return {'chunks':c.count(),'documents':6,'embedding_model':os.getenv('EMBEDDING_MODEL','sentence-transformers/all-MiniLM-L6-v2'),'llm_configured':bool(GEMINI_API_KEY)}
+    c,_=resources(); return {'chunks':c.count(),'documents':6,'embedding_model':os.getenv('EMBEDDING_MODEL','gemini-embedding-001'),'llm_configured':bool(GEMINI_API_KEY)}
+
