@@ -22,7 +22,7 @@ const API = import.meta.env.VITE_API_URL || '';
 
 const welcomeMessage = {
   role: 'assistant',
-  text: 'Hello! Iâ€™m FinBase Support, your policy-grounded banking assistant. Ask me about fixed deposits, payments, cards, savings accounts, personal loans, or KYC. Iâ€™ll show the source documents behind my answers.',
+  text: "Hello! I'm FinBase Support, your policy-grounded banking assistant. Ask me about fixed deposits, payments, cards, savings accounts, personal loans, or KYC. I'll show the source documents behind my answers.",
   sources: []
 };
 
@@ -64,14 +64,12 @@ function getFollowUps(question = '', answer = '', askedQuestions = []) {
     ];
   } else if (/fd|fixed deposit|premature|withdrawal|interest rate/.test(q)) {
     candidates = [
-      ['How is interest calculated on a fixed deposit?', /interest|rate|calculation/.test(evidence)],
-      ['What happens when my FD reaches maturity?', /maturity|mature/.test(evidence)],
-      ['Can I withdraw only part of my FD?', /withdraw|partial/.test(evidence)],
-      ['Can I renew my FD automatically?', /renew|maturity/.test(evidence)],
-      ['Are special FD rates available for senior citizens?', /senior citizen|interest rate/.test(evidence)],
-      ['What penalty applies to premature FD closure?', /penalty|premature|withdrawal/.test(evidence)],
-      ['How are FD interest payments made?', /interest|payment|payout/.test(evidence)],
-      ['Can I use my FD as collateral for a loan?', /loan|collateral|lien/.test(evidence)]
+      ['What is the minimum and maximum FD deposit?', /minimum deposit|maximum deposit|per booking/.test(evidence)],
+      ['What interest rates apply to different FD tenures?', /interest rate|tenure|compounded/.test(evidence)],
+      ['What additional interest do senior citizens receive?', /senior citizen|60\+|additional interest/.test(evidence)],
+      ['What penalty applies to premature FD withdrawal?', /penalty|premature|withdrawal/.test(evidence)],
+      ['What happens if I close my FD within seven days?', /7 days|zero interest|premature/.test(evidence)],
+      ['How often is FD interest compounded?', /quarterly compounded|compounding frequency|at maturity/.test(evidence)]
     ];
   } else if (/upi|payment|refund|transaction|settlement/.test(q)) {
     candidates = [
