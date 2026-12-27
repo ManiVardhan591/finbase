@@ -1,0 +1,1 @@
+The backend evaluation runner is `python -m app.evaluate` from the `backend/` directory. It creates a small reproducible document-retrieval report. It intentionally does not fabricate answer-correctness or groundedness scores: those require a reviewed gold answer set and manual/automated adjudication.
